@@ -125,6 +125,7 @@ public class SivCipher extends CipherSpi {
 	protected byte[] engineDoFinal(byte[] input, int inputOffset, int inputLen) throws IllegalBlockSizeException, BadPaddingException {
 		int outputSize = engineGetOutputSize(inputLen);
 		if (outputSize < 0) {
+			resetState();
 			throw new IllegalBlockSizeException("Ciphertext too short (must be at least 16 bytes including SIV tag)");
 		}
 		byte[] output = new byte[outputSize];
@@ -141,36 +142,44 @@ public class SivCipher extends CipherSpi {
 	protected int engineDoFinal(byte[] input, int inputOffset, int inputLen, byte[] output, int outputOffset) throws ShortBufferException, IllegalBlockSizeException, BadPaddingException {
 		int outputSize = engineGetOutputSize(inputLen);
 		if (outputSize < 0) {
+			resetState();
 			throw new IllegalBlockSizeException("Ciphertext too short (must be at least 16 bytes including SIV tag)");
 		}
 		int availableSpace = output.length - outputOffset;
 		if (availableSpace < outputSize) {
+			// keep internal state, so the caller can retry with a larger output buffer:
 			throw new ShortBufferException();
 		}
-		engineUpdate(input, inputOffset, inputLen);
 
-		int resultLength;
-		SivEngine siv = new SivEngine(this.key);
-		byte[][] aad = this.aad.toArray(new byte[this.aad.size()][]);
-		if (this.opmode == Cipher.ENCRYPT_MODE || this.opmode == Cipher.WRAP_MODE) {
-			resultLength = siv.encrypt(inputBuffer, output, outputOffset, aad);
-		} else if (this.opmode == Cipher.DECRYPT_MODE || this.opmode == Cipher.UNWRAP_MODE) {
-			// for security reasons we can't write into output directly before checking integrity:
-			byte[] plaintext = new byte[0];
-			try {
-				plaintext = siv.decrypt(inputBuffer, aad);
-				System.arraycopy(plaintext, 0, output, outputOffset, plaintext.length);
-				resultLength = plaintext.length;
-			} finally {
-				Arrays.fill(plaintext, (byte) 0x00);
+		try {
+			engineUpdate(input, inputOffset, inputLen);
+			int resultLength;
+			SivEngine siv = new SivEngine(this.key);
+			byte[][] aad = this.aad.toArray(new byte[this.aad.size()][]);
+			if (this.opmode == Cipher.ENCRYPT_MODE || this.opmode == Cipher.WRAP_MODE) {
+				resultLength = siv.encrypt(inputBuffer, output, outputOffset, aad);
+			} else if (this.opmode == Cipher.DECRYPT_MODE || this.opmode == Cipher.UNWRAP_MODE) {
+				// for security reasons we can't write into output directly before checking integrity:
+				byte[] plaintext = new byte[0];
+				try {
+					plaintext = siv.decrypt(inputBuffer, aad);
+					System.arraycopy(plaintext, 0, output, outputOffset, plaintext.length);
+					resultLength = plaintext.length;
+				} finally {
+					Arrays.fill(plaintext, (byte) 0x00);
+				}
+			} else {
+				throw new IllegalStateException("Invalid opmode " + this.opmode);
 			}
-		} else {
-			throw new IllegalStateException("Invalid opmode " + this.opmode);
+			return resultLength;
+		} finally {
+			// reset internal state, also if the operation failed:
+			resetState();
 		}
+	}
 
-		// reset internal state:
+	private void resetState() {
 		this.inputBuffer = EMPTY;
 		this.aad.clear();
-		return resultLength;
 	}
 }
