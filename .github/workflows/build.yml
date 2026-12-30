@@ -7,14 +7,15 @@ on:
 env:
   JAVA_VERSION: 21
 
+permissions: {} # each job declares what it needs
+
 jobs:
   build:
     name: Build and Test
     runs-on: ubuntu-latest
     permissions:
       contents: read # Required for checkout
-      id-token: write # OIDC token for the attestations step
-      attestations: write # Required for the attestations step
+      id-token: write # OIDC token for the SonarQube Cloud authentication step
     outputs:
       sha256: ${{ steps.checksums.outputs.sha256 }}
     steps:
@@ -33,21 +34,30 @@ jobs:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
           restore-keys: ${{ runner.os }}-sonar
-      - name: Ensure to use tagged version
+      - name: Verify project version matches tag
         if: startsWith(github.ref, 'refs/tags/')
-        run: ./mvnw versions:set --file ./pom.xml -DnewVersion=${GITHUB_REF##*/}
+        run: |
+          PROJECT_VERSION=$(./mvnw help:evaluate "-Dexpression=project.version" -q -DforceStdout)
+          if [ "${PROJECT_VERSION}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error file=pom.xml::Project version ${PROJECT_VERSION} does not match tag ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+      - name: Authenticate to SonarQube Cloud
+        id: sonar-auth
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
+        with:
+          export-env: false
       - name: Build and Test
         run: >
           ./mvnw -B verify --no-transfer-progress
           jacoco:report
           org.sonarsource.scanner.maven:sonar-maven-plugin:sonar
           -Pcoverage
-          -Dsonar.projectKey=cryptomator_siv-mode
-          -Dsonar.organization=cryptomator
-          -Dsonar.host.url=https://sonarcloud.io
+          -Dsonar.projectKey=${{ steps.sonar-auth.outputs.project-key }}
+          -Dsonar.organization=${{ steps.sonar-auth.outputs.organization }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Needed to get PR information, if any
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_TOKEN: ${{ steps.sonar-auth.outputs.sonar-token }} # short-lived, valid for 30 minutes
       - name: Calculate Checksums
         id: checksums
         run: |
@@ -56,17 +66,28 @@ jobs:
             shasum -a256 target/*.jar
             echo EOF
           } >> $GITHUB_OUTPUT
-      - name: Attest
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
-        with:
-          subject-path: |
-            target/*.jar
-            target/*.pom
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: artifacts
           path: target/*.jar
+
+  attest:
+    name: Attest
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # OIDC token for the attestations step
+      attestations: write # Required for the attestations step
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: artifacts
+          path: target
+      - name: Attest
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: target/*.jar
 
   deploy-central:
     name: Deploy to Maven Central
@@ -89,14 +110,19 @@ jobs:
           server-username-env-var: MAVEN_CENTRAL_USERNAME
           server-password-env-var: MAVEN_CENTRAL_PASSWORD
           mvn-server-repository-origins: central:https://central.sonatype.com
-      - name: Ensure to use tagged version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: ./mvnw versions:set --file ./pom.xml -DnewVersion=${GITHUB_REF##*/}
       - name: Verify project version is -SNAPSHOT
         if: startsWith(github.ref, 'refs/tags/') == false
         run: |
           PROJECT_VERSION=$(./mvnw help:evaluate "-Dexpression=project.version" -q -DforceStdout)
           test "${PROJECT_VERSION: -9}" = "-SNAPSHOT"
+      - name: Verify jars match the build job's checksums
+        run: |
+          ./mvnw verify -B -DskipTests --no-transfer-progress
+          echo "$EXPECTED_SHA256" > target/expected.sha256
+          shasum -a256 target/*.jar > target/actual.sha256
+          diff target/expected.sha256 target/actual.sha256
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
       - name: Deploy to Maven Central
         run: ./mvnw deploy -B -DskipTests -Psign,deploy-central --no-transfer-progress
         env:
@@ -124,14 +150,19 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: 'temurin'
           cache: 'maven'
-      - name: Ensure to use tagged version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: ./mvnw versions:set --file ./pom.xml -DnewVersion=${GITHUB_REF##*/}
       - name: Verify project version is -SNAPSHOT
         if: startsWith(github.ref, 'refs/tags/') == false
         run: |
           PROJECT_VERSION=$(./mvnw help:evaluate "-Dexpression=project.version" -q -DforceStdout)
           test "${PROJECT_VERSION: -9}" = "-SNAPSHOT"
+      - name: Verify jars match the build job's checksums
+        run: |
+          ./mvnw verify -B -DskipTests --no-transfer-progress
+          echo "$EXPECTED_SHA256" > target/expected.sha256
+          shasum -a256 target/*.jar > target/actual.sha256
+          diff target/expected.sha256 target/actual.sha256
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
       - name: Deploy to GitHub Packages
         run: ./mvnw deploy -B -DskipTests -Psign,deploy-github --no-transfer-progress
         env:
@@ -143,9 +174,8 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # Required for the release step
-    needs: [build, deploy-central, deploy-github]
+    permissions: {} # uses CRYPTOBOT_RELEASE_TOKEN instead of GITHUB_TOKEN
+    needs: [build, attest, deploy-central, deploy-github]
     if: startsWith(github.ref, 'refs/tags/')
     steps:
       - name: Create Release
