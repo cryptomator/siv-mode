@@ -65,6 +65,8 @@ Starting with version 1.5.0, you can reproduce the build by:
 2. Checkout the tagged version you want to build.
 3. Run `./mvnw clean package artifact:compare -DskipTests`
 
+For releases after 2.0.0-rc1, see [release.yml](.github/workflows/release.yml) for the JDK version and add the option `-Dproject.build.outputTimestamp=…` stated in the release notes to the command.
+
 ## License
 Distributed under the MIT X Consortium license. See the LICENSE file for more info.
 

@@ -1,0 +1,27 @@
+name: Release
+on:
+  push:
+    tags:
+      - '*'
+
+permissions: {} # each job declares what it needs
+
+jobs:
+  release:
+    name: Release
+    uses: cryptomator/workflows/.github/workflows/maven-release.yml@c4dd9f2c576ee1572e19e422fc92287aa562b494d8b5f16f9514ef0fa7e99f33
+    permissions:
+      contents: read # Required for checkout
+      actions: read # Required to check the release environment
+      packages: write # Required to deploy to GitHub Packages
+      id-token: write # OIDC token for the attestation and sigstore signing
+      attestations: write # Required to store the attestation
+      artifact-metadata: write # Required for the attest action
+    with:
+      java-version: '21'
+    secrets:
+      MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+      MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+      RELEASES_GPG_PASSPHRASE: ${{ secrets.RELEASES_GPG_PASSPHRASE }}
+      RELEASES_GPG_PRIVATE_KEY: ${{ secrets.RELEASES_GPG_PRIVATE_KEY }}
+      CRYPTOBOT_RELEASE_TOKEN: ${{ secrets.CRYPTOBOT_RELEASE_TOKEN }}

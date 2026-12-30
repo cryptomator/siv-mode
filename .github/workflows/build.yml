@@ -1,8 +1,8 @@
 name: Build
 on:
   push:
-  pull_request_target:
-    types: [labeled]
+    branches: ['**'] # tags are handled by release.yml
+  pull_request:
 
 env:
   JAVA_VERSION: 21
@@ -16,8 +16,6 @@ jobs:
     permissions:
       contents: read # Required for checkout
       id-token: write # OIDC token for the SonarQube Cloud authentication step
-    outputs:
-      sha256: ${{ steps.checksums.outputs.sha256 }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -34,14 +32,6 @@ jobs:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
           restore-keys: ${{ runner.os }}-sonar
-      - name: Verify project version matches tag
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          PROJECT_VERSION=$(./mvnw help:evaluate "-Dexpression=project.version" -q -DforceStdout)
-          if [ "${PROJECT_VERSION}" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error file=pom.xml::Project version ${PROJECT_VERSION} does not match tag ${GITHUB_REF_NAME}"
-            exit 1
-          fi
       - name: Authenticate to SonarQube Cloud
         id: sonar-auth
         uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
@@ -58,148 +48,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Needed to get PR information, if any
           SONAR_TOKEN: ${{ steps.sonar-auth.outputs.sonar-token }} # short-lived, valid for 30 minutes
-      - name: Calculate Checksums
-        id: checksums
-        run: |
-          {
-            echo 'sha256<<EOF'
-            shasum -a256 target/*.jar
-            echo EOF
-          } >> $GITHUB_OUTPUT
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: artifacts
           path: target/*.jar
-
-  attest:
-    name: Attest
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write # OIDC token for the attestations step
-      attestations: write # Required for the attestations step
-    needs: [build]
-    if: startsWith(github.ref, 'refs/tags/')
-    steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: artifacts
-          path: target
-      - name: Attest
-        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
-        with:
-          subject-path: target/*.jar
-
-  deploy-central:
-    name: Deploy to Maven Central
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write # OIDC token for sigstore signing
-      contents: read # Required for sigstore signing
-    needs: [build]
-    if: github.repository_owner == 'cryptomator' && (startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[deploy]'))
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          distribution: 'temurin'
-          java-version: ${{ env.JAVA_VERSION }}
-          cache: 'maven'
-          server-id: central
-          server-username-env-var: MAVEN_CENTRAL_USERNAME
-          server-password-env-var: MAVEN_CENTRAL_PASSWORD
-          mvn-server-repository-origins: central:https://central.sonatype.com
-      - name: Verify project version is -SNAPSHOT
-        if: startsWith(github.ref, 'refs/tags/') == false
-        run: |
-          PROJECT_VERSION=$(./mvnw help:evaluate "-Dexpression=project.version" -q -DforceStdout)
-          test "${PROJECT_VERSION: -9}" = "-SNAPSHOT"
-      - name: Verify jars match the build job's checksums
-        run: |
-          ./mvnw verify -B -DskipTests --no-transfer-progress
-          echo "$EXPECTED_SHA256" > target/expected.sha256
-          shasum -a256 target/*.jar > target/actual.sha256
-          diff target/expected.sha256 target/actual.sha256
-        env:
-          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
-      - name: Deploy to Maven Central
-        run: ./mvnw deploy -B -DskipTests -Psign,deploy-central --no-transfer-progress
-        env:
-          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.RELEASES_GPG_PASSPHRASE }}
-          MAVEN_GPG_KEY: ${{ secrets.RELEASES_GPG_PRIVATE_KEY }} # Value of the GPG private key to import
-          MAVEN_GPG_KEY_FINGERPRINT: ${{ vars.RELEASES_GPG_KEY_FINGERPRINT }}
-
-  deploy-github:
-    name: Deploy to GitHub Packages
-    runs-on: ubuntu-latest
-    permissions:
-      packages: write # Required for the deploy to GitHub Packages step
-      id-token: write # OIDC token for sigstore signing
-      contents: read # Required for sigstore signing
-    needs: [build]
-    if: github.repository_owner == 'cryptomator' && (startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[deploy]'))
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          java-version: ${{ env.JAVA_VERSION }}
-          distribution: 'temurin'
-          cache: 'maven'
-      - name: Verify project version is -SNAPSHOT
-        if: startsWith(github.ref, 'refs/tags/') == false
-        run: |
-          PROJECT_VERSION=$(./mvnw help:evaluate "-Dexpression=project.version" -q -DforceStdout)
-          test "${PROJECT_VERSION: -9}" = "-SNAPSHOT"
-      - name: Verify jars match the build job's checksums
-        run: |
-          ./mvnw verify -B -DskipTests --no-transfer-progress
-          echo "$EXPECTED_SHA256" > target/expected.sha256
-          shasum -a256 target/*.jar > target/actual.sha256
-          diff target/expected.sha256 target/actual.sha256
-        env:
-          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
-      - name: Deploy to GitHub Packages
-        run: ./mvnw deploy -B -DskipTests -Psign,deploy-github --no-transfer-progress
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.RELEASES_GPG_PASSPHRASE }}
-          MAVEN_GPG_KEY: ${{ secrets.RELEASES_GPG_PRIVATE_KEY }} # Value of the GPG private key to import
-          MAVEN_GPG_KEY_FINGERPRINT: ${{ vars.RELEASES_GPG_KEY_FINGERPRINT }}
-
-  release:
-    name: Release
-    runs-on: ubuntu-latest
-    permissions: {} # uses CRYPTOBOT_RELEASE_TOKEN instead of GITHUB_TOKEN
-    needs: [build, attest, deploy-central, deploy-github]
-    if: startsWith(github.ref, 'refs/tags/')
-    steps:
-      - name: Create Release
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
-        with:
-          prerelease: true
-          token: ${{ secrets.CRYPTOBOT_RELEASE_TOKEN }}
-          generate_release_notes: true
-          body: |-
-            ### Full Changelog
-            See [CHANGELOG.md](https://github.com/cryptomator/siv-mode/blob/develop/CHANGELOG.md).
-            
-            ### Maven Coordinates
-            ```xml
-              <dependency>
-                <groupId>org.cryptomator</groupId>
-                <artifactId>siv-mode</artifactId>
-                <version>${{ github.ref_name }}</version>
-              </dependency>
-            ```
-
-            ### Artifact Checksums
-            ```txt
-            ${{ needs.build.outputs.sha256 }}
-            ```
-
-            See [README.md](https://github.com/cryptomator/siv-mode/#reproducible-builds) section regarding reproducing this build.
